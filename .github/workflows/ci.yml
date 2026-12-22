@@ -1,0 +1,20 @@
+name: Vérification C et Valgrind
+
+on: [push, pull_request]
+
+jobs:
+  build-and-valgrind:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Valgrind
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+
+      - name: Compiler le projet
+        run: gcc -Wall -Wextra -Werror -g *.c -o programme
+
+      - name: Vérifier la mémoire avec Valgrind
+        run: valgrind --leak-check=full --show-leak-kinds=all --track-origins=yes --error-exitcode=1 ./programme
