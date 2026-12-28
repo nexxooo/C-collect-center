@@ -14,7 +14,88 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y valgrind
 
       - name: Compiler le projet
-        run: make
+        run: make re
 
-      - name: Vérifier la mémoire avec Valgrind
-        run: valgrind --leak-check=full --show-leak-kinds=all --track-origins=yes --error-exitcode=1 ./bin/mon_programme
+      - name: Simuler les commandes (COLIS, invalide, ETAT, QUIT) sous Valgrind
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f journal_colis.log valgrind-*.log
+
+          timeout 30 bash -c '
+            {
+              printf "COLIS C1 A 1.5\n"
+              sleep 0.2
+              printf "COLIS C2 B 2.0\n"
+              sleep 0.2
+              printf "COLIS C3 C 3.25\n"
+              sleep 0.2
+              printf "COLIS BAD Z -5\n"
+              sleep 0.2
+              printf "ETAT\n"
+              sleep 0.3
+              printf "QUIT\n"
+            } | valgrind \
+              --trace-children=yes \
+              --leak-check=full \
+              --show-leak-kinds=all \
+              --track-origins=yes \
+              --error-exitcode=1 \
+              --log-file=valgrind-%p.log \
+              ./bin/mon_programme
+          ' | tee ci_run1.out
+
+          grep -q "Colis traites : 3 / 20 | Poids total : 6.75 kg" ci_run1.out
+          grep -q "FIN DE SIMULATION DEMANDEE" ci_run1.out
+          grep -q "COLIS id=C1 dest=A poids=1.50" journal_colis.log
+          grep -q "COLIS id=C2 dest=B poids=2.00" journal_colis.log
+          grep -q "COLIS id=C3 dest=C poids=3.25" journal_colis.log
+          ! grep -q "BAD" journal_colis.log
+
+          shopt -s nullglob
+          logs=(valgrind-*.log)
+          test "${#logs[@]}" -eq 3
+          for log in "${logs[@]}"; do
+            cat "$log"
+            grep -q "ERROR SUMMARY: 0 errors from 0 contexts" "$log"
+          done
+          rm -f ci_run1.out journal_colis.log valgrind-*.log
+
+      - name: Simuler 20 colis (arrêt automatique) sous Valgrind
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f journal_colis.log valgrind-*.log
+
+          timeout 30 bash -c '
+            {
+              for i in $(seq 1 20); do
+                case $((i % 3)) in
+                  1) zone=A ;;
+                  2) zone=B ;;
+                  0) zone=C ;;
+                esac
+                printf "COLIS ID%d %s 1.5\n" "$i" "$zone"
+              done
+              sleep 3
+            } | valgrind \
+              --trace-children=yes \
+              --leak-check=full \
+              --show-leak-kinds=all \
+              --track-origins=yes \
+              --error-exitcode=1 \
+              --log-file=valgrind-%p.log \
+              ./bin/mon_programme
+          ' | tee ci_run2.out
+
+          grep -q "Colis traites : 20 / 20 | Poids total : 30.00 kg" ci_run2.out
+          grep -q "OBJECTIF DE 20 COLIS ATTEINT : ARRET AUTOMATIQUE" ci_run2.out
+
+          shopt -s nullglob
+          logs=(valgrind-*.log)
+          test "${#logs[@]}" -eq 3
+          for log in "${logs[@]}"; do
+            cat "$log"
+            grep -q "ERROR SUMMARY: 0 errors from 0 contexts" "$log"
+          done
+          rm -f ci_run2.out journal_colis.log valgrind-*.log
