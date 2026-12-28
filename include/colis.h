@@ -1,7 +1,9 @@
-#pragma once
+#ifndef COLIS_H
+#define COLIS_H
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <sys/types.h>
 
 #define NB_ZONES 3
 #define OBJECTIF_COLIS 20
@@ -52,4 +54,8 @@ typedef struct etat_centre {
   bool nouveau_colis;
   bool objectif_atteint;
   bool fin_simulation;
+  bool est_reponse_etat;
+  pid_t pid_tri;
 } etat_centre;
+
+#endif

@@ -1,4 +1,6 @@
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "affichage.h"
 
@@ -8,7 +10,15 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/select.h>
 #include <unistd.h>
+
+enum etat_lecture_fifo {
+  LECTURE_ERREUR = -1,
+  LECTURE_EOF = 0,
+  LECTURE_OK = 1,
+  LECTURE_EAGAIN = 2
+};
 
 static volatile sig_atomic_t maj_recue = 0;
 static volatile sig_atomic_t arret_affichage = 0;
@@ -25,24 +35,28 @@ static void gestionnaire_arret(int sig) {
 
 static int installer_signaux_affichage(void) {
   struct sigaction sa;
-
-  sa.sa_handler = gestionnaire_sigusr1;
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = 0;
+
+  sa.sa_handler = gestionnaire_sigusr1;
   if (sigaction(SIGUSR1, &sa, NULL) == -1) {
     perror("sigaction SIGUSR1 affichage");
     return -1;
   }
 
   sa.sa_handler = gestionnaire_arret;
-  sigemptyset(&sa.sa_mask);
-  sa.sa_flags = 0;
   if (sigaction(SIGTERM, &sa, NULL) == -1) {
     perror("sigaction SIGTERM affichage");
     return -1;
   }
   if (sigaction(SIGINT, &sa, NULL) == -1) {
     perror("sigaction SIGINT affichage");
+    return -1;
+  }
+
+  sa.sa_handler = SIG_IGN;
+  if (sigaction(SIGPIPE, &sa, NULL) == -1) {
+    perror("sigaction SIGPIPE affichage");
     return -1;
   }
 
@@ -62,38 +76,46 @@ static char nom_zone(destination dest) {
   }
 }
 
-/*
- * Lit exactement 'taille' octets sur fd (gère les lectures partielles et EINTR).
- * Retourne 1 si OK, 0 si fin de fichier (EOF), -1 si erreur ou arrêt demandé.
- */
-static int lire_etat_fifo(int fd, etat_centre *etat) {
+static int lire_etat_fifo_nb(int fd, etat_centre *etat,
+                             const sigset_t *mask_unblocked) {
   char *ptr = (char *)etat;
   size_t total_lu = 0;
   size_t a_lire = sizeof(*etat);
 
   while (total_lu < a_lire) {
-    if (arret_affichage && total_lu == 0) {
-      return -1;
-    }
-
     ssize_t n = read(fd, ptr + total_lu, a_lire - total_lu);
+    if (n > 0) {
+      total_lu += (size_t)n;
+      continue;
+    }
     if (n == 0) {
-      return 0; /* EOF : le processus TRI a fermé le pipe nommé */
+      return LECTURE_EOF;
     }
-    if (n == -1) {
-      if (errno == EINTR) {
-        if (arret_affichage && total_lu == 0) {
-          return -1;
-        }
-        continue;
+    if (errno == EINTR) {
+      continue;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (total_lu == 0) {
+        return LECTURE_EAGAIN;
       }
-      perror("read FIFO_TRI_AFFICHAGE");
-      return -1;
+      if (fd >= FD_SETSIZE) {
+        return LECTURE_ERREUR;
+      }
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(fd, &rfds);
+      int ready = pselect(fd + 1, &rfds, NULL, NULL, NULL, mask_unblocked);
+      if (ready == -1 && errno != EINTR) {
+        perror("pselect FIFO_TRI_AFFICHAGE");
+        return LECTURE_ERREUR;
+      }
+      continue;
     }
-    total_lu += (size_t)n;
+    perror("read FIFO_TRI_AFFICHAGE");
+    return LECTURE_ERREUR;
   }
 
-  return 1;
+  return LECTURE_OK;
 }
 
 void afficher_etat_console(const etat_centre *etat) {
@@ -153,6 +175,34 @@ int lancer_processus_affichage(void) {
     }
   }
 
+  int flags = fcntl(fd_fifo, F_GETFL, 0);
+  if (flags == -1 || fcntl(fd_fifo, F_SETFL, flags | O_NONBLOCK) == -1) {
+    perror("fcntl O_NONBLOCK FIFO_TRI_AFFICHAGE");
+    close(fd_fifo);
+    return EXIT_FAILURE;
+  }
+
+  sigset_t mask_bloque;
+  sigemptyset(&mask_bloque);
+  sigaddset(&mask_bloque, SIGUSR1);
+  sigaddset(&mask_bloque, SIGTERM);
+  sigaddset(&mask_bloque, SIGINT);
+  if (sigprocmask(SIG_BLOCK, &mask_bloque, NULL) == -1) {
+    perror("sigprocmask SIG_BLOCK affichage");
+    close(fd_fifo);
+    return EXIT_FAILURE;
+  }
+
+  sigset_t mask_unblocked;
+  if (sigprocmask(SIG_SETMASK, NULL, &mask_unblocked) == -1) {
+    perror("sigprocmask get affichage");
+    close(fd_fifo);
+    return EXIT_FAILURE;
+  }
+  sigdelset(&mask_unblocked, SIGUSR1);
+  sigdelset(&mask_unblocked, SIGTERM);
+  sigdelset(&mask_unblocked, SIGINT);
+
   FILE *journal = fopen(FICHIER_JOURNAL, "a");
   if (journal == NULL) {
     perror("fopen journal");
@@ -163,12 +213,33 @@ int lancer_processus_affichage(void) {
   fprintf(journal, "--- Nouvelle session de tri ---\n");
   fflush(journal);
 
-  etat_centre etat;
-  int res;
-  while ((res = lire_etat_fifo(fd_fifo, &etat)) == 1) {
+  bool eof_recu = false;
+  while (!eof_recu) {
+    if (!maj_recue && !arret_affichage) {
+      sigsuspend(&mask_unblocked);
+    }
     maj_recue = 0;
-    journaliser_colis(journal, &etat);
-    afficher_etat_console(&etat);
+
+    for (;;) {
+      etat_centre etat;
+      int res = lire_etat_fifo_nb(fd_fifo, &etat, &mask_unblocked);
+      if (res == LECTURE_OK) {
+        journaliser_colis(journal, &etat);
+        afficher_etat_console(&etat);
+        if (etat.est_reponse_etat && etat.pid_tri > 0) {
+          kill(etat.pid_tri, SIGUSR2);
+        }
+      } else if (res == LECTURE_EAGAIN) {
+        break;
+      } else {
+        eof_recu = true;
+        break;
+      }
+    }
+
+    if (arret_affichage && !eof_recu) {
+      break;
+    }
   }
 
   fclose(journal);
