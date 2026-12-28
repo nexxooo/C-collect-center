@@ -1,6 +1,8 @@
 *.o
 bin/
+obj/
 build/
 *.exe
 vgcore.*
+journal_colis.log
 

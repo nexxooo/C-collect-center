@@ -1,6 +1,6 @@
 CC       = gcc
-CFLAGS   = -Wall -Wextra -g -O2 -std=c23
-CPPFLAGS = -Iinclude 
+CFLAGS   = -Wall -Wextra -g -O2 -std=c23 -pthread
+CPPFLAGS = -Iinclude -D_POSIX_C_SOURCE=200809L
 
 SRC_DIR  = src
 OBJ_DIR  = obj
